@@ -125,6 +125,7 @@ async def play(ws):
         async with auth_slots:
             uid, exp = await asyncio.to_thread(verify, token)
     except Exception:
+        await ws.send('{"op":"error","code":4001}')
         await ws.close(4001, "Login necessario")
         return
     if uid in sessions or len(sessions) >= 32:

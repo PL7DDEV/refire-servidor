@@ -16,6 +16,7 @@ class MatchTest(unittest.IsolatedAsyncioTestCase):
             url = f"ws://127.0.0.1:{service.sockets[0].getsockname()[1]}/v1/play"
             async with connect(url) as bad:
                 await bad.send('{"op":"create"}')
+                self.assertEqual(json.loads(await bad.recv()), {"op": "error", "code": 4001})
                 with self.assertRaises(ConnectionClosed):
                     await bad.recv()
                 self.assertEqual(bad.close_code, 4001)
