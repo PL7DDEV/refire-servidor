@@ -1,57 +1,66 @@
-import json
-import asyncio
-import unittest
-import time
+import asyncio,json,os,time,unittest
 from unittest.mock import patch
+from contextlib import AsyncExitStack
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
-import os
-os.environ.setdefault("FIREBASE_PROJECT_ID", "demo-refire")
-import server
+os.environ.setdefault("FIREBASE_PROJECT_ID","demo")
+import server as s
 
+async def receive(ws,op):
+    async with asyncio.timeout(10):
+        while True:
+            m=json.loads(await ws.recv())
+            if m["op"]==op:return m
 
-class MatchTest(unittest.IsolatedAsyncioTestCase):
-    async def test_duel(self):
-        async with server.serve(server.play, "127.0.0.1", 0, process_request=server.health) as service:
-            url = f"ws://127.0.0.1:{service.sockets[0].getsockname()[1]}/v1/play"
+class Tests(unittest.IsolatedAsyncioTestCase):
+    def test_bots(self):
+        class Socket:
+            transport=type("T",(),{"get_write_buffer_size":lambda self:0})()
+        with patch.object(s,"broadcast"):
+            r=s.Match("ranked",0)
+            p=r.add(Socket(),"A")
+            r.tick(29.99)
+            self.assertFalse(r.started)
+            r.tick(30)
+            self.assertEqual(len(r.live),45)
+            self.assertEqual(r.humans,1)
+            p.stage=0
+            for i in range(2900):
+                p.last=30+i*.125
+                r.tick(p.last)
+                if r.done:break
+            self.assertTrue(r.done)
+    async def test_full(self):
+        s.rooms.clear()
+        async with AsyncExitStack() as stack:
+            service=await stack.enter_async_context(s.serve(s.play,"127.0.0.1",0,process_request=s.health))
+            url=f"ws://127.0.0.1:{service.sockets[0].getsockname()[1]}/v2/br"
             async with connect(url) as bad:
-                await bad.send('{"op":"create"}')
-                self.assertEqual(json.loads(await bad.recv()), {"op": "error", "code": 4001})
-                with self.assertRaises(ConnectionClosed):
-                    await bad.recv()
-                self.assertEqual(bad.close_code, 4001)
-            ticker = asyncio.create_task(server.tick())
-            try:
-                with patch.object(server, "verify", lambda t: (t, time.time()+30)):
-                    async with connect(url) as a, connect(url) as b:
-                        await a.send('{"op":"create","token":"a.b.c"}')
-                        first = json.loads(await a.recv())
-                        await b.send(json.dumps(dict(op="join", code=first["code"], token="x.y.z")))
-                        self.assertEqual(json.loads(await b.recv())["slot"], 2)
-                        await b.send('{"op":"move","x":0,"z":1,"yaw":3.14,"hp":5000}')
-                        await asyncio.sleep(.15)
-                        state = json.loads(await a.recv())
-                        self.assertEqual(state["players"][1][4], 200)
-                        self.assertGreater(state["players"][1][2], -6)
-                        for _ in range(8):
-                            await a.send('{"op":"fire","damage":9999}')
-                            await a.send('{"op":"fire"}')
-                            await asyncio.sleep(.2)
-                        async with asyncio.timeout(3):
-                            for client in [a,b]:
-                                first_hit = None
-                                while True:
-                                    state = json.loads(await client.recv())
-                                    hp = state["players"][1][4]
-                                    if hp < 200 and first_hit is None:
-                                        first_hit = hp
-                                    if state["winner"]:
-                                        self.assertEqual(first_hit, 174)
-                                        self.assertEqual(state["winner"], 1)
-                                        self.assertEqual(hp, 0)
-                                        break
-                    await asyncio.sleep(.1)
-                    self.assertFalse(server.sessions)
-                    self.assertFalse(server.rooms)
-            finally:
-                ticker.cancel()
+                await bad.send('{}')
+                self.assertEqual(json.loads(await bad.recv())["code"],4001)
+                with self.assertRaises(ConnectionClosed):await bad.recv()
+                self.assertEqual(bad.close_code,4001)
+            stack.enter_context(patch.object(s,"verify",lambda t:(t,time.time()+600)))
+            ticker=asyncio.create_task(s.tick())
+            stack.callback(ticker.cancel)
+            async def client(i):
+                ws=await stack.enter_async_context(connect(url))
+                await ws.send(json.dumps(dict(op="queue",token=f"a.{i}.c",mode="ranked" if i==45 else "casual")))
+                return ws
+            sockets=await asyncio.gather(*(client(i) for i in range(46)))
+            starts=await asyncio.gather(*(receive(w,"start") for w in sockets[:45]))
+            self.assertEqual(len(set(m["slot"] for m in starts)),45)
+            self.assertEqual(starts[0]["humans"],45)
+            self.assertEqual((await receive(sockets[-1],"queue"))["count"],1)
+            for i,w in enumerate(sockets[:45]):
+                await w.send(json.dumps(dict(op="move",a=[0,0,-i,0,0,6,0,0,0,0])))
+            await asyncio.sleep(.35)
+            a,b=sockets[:2]
+            for _ in range(2):
+                await a.send(json.dumps(dict(op="fire",id=starts[1]["slot"],head=True,damage=30000)))
+                self.assertEqual((await receive(a,"hit"))["amount"],196 if _==0 else 4)
+                if not _:await asyncio.sleep(.95)
+            self.assertEqual((await receive(b,"end"))["place"],45)
+            self.assertEqual(len(s.sessions),46)
+            await asyncio.gather(*(w.close() for w in sockets))
+        self.assertFalse(s.sessions)
