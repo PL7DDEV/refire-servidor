@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 
 import jwt
+from royale import checkout
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
@@ -271,7 +272,7 @@ class Match:
                 p.next_ice=now+.8
                 self.seq+=1
                 self.walls[self.seq]=(a,now+25,360)
-                self.events.append(["ice",self.seq,a,m.get("refire") is True])
+                self.events.append(["ice",self.seq,a,m.get("refire") is True,m.get("angel") is True])
         elif op=="crack" and idx(key,1,self.seq) and key in self.walls and now>=p.next_fire:
             a,expiry,hp=self.walls[key]
             if math.hypot(a[0]-p.x,a[2]-p.z)>70:return
@@ -400,7 +401,9 @@ def admit(key,uid,ws,hello,now,seat):
     group=waiting.setdefault(key,{"since":now,"clients":{}})
     clients=group["clients"]
     styles=hello.get("styles",[])
-    styles=[3 if isinstance(styles,list) and len(styles)==3 and idx(styles[0],3,3) else 0,0,0]
+    if not isinstance(styles,list) or len(styles) not in (3,5):styles=[0]*5
+    styles=styles+[0]*(5-len(styles))
+    styles=[v if type(v)==int and v in allowed else 0 for v,allowed in zip(styles,[(3,),range(4,8),(),(9,),(10,)])]
     clients[uid]=(ws,str(hello.get("name","Jogador")),styles,seat,hello.get("voice") is True)
     if len(clients)<len(party):
         for client,_,_,_,_ in clients.values():
@@ -433,6 +436,14 @@ async def play(ws):
     except Exception:
         await ws.send('{"op":"error","code":4001}')
         await ws.close(4001,"Login necessario")
+        return
+    if hello.get("op")=="royale":
+        try:
+            async with auth_slots:
+                answer=await asyncio.to_thread(checkout,PROJECT,uid,token,hello)
+        except Exception:
+            answer={"status":"offline"}
+        await ws.send(json.dumps(answer))
         return
     mode=hello.get("mode")
     if hello.get("op")!="queue" or mode not in ("casual","ranked"):
