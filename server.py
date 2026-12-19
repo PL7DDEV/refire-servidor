@@ -271,7 +271,7 @@ class Match:
                 p.next_ice=now+.8
                 self.seq+=1
                 self.walls[self.seq]=(a,now+25,360)
-                self.events.append(["ice",self.seq,a])
+                self.events.append(["ice",self.seq,a,m.get("refire") is True])
         elif op=="crack" and idx(key,1,self.seq) and key in self.walls and now>=p.next_fire:
             a,expiry,hp=self.walls[key]
             if math.hypot(a[0]-p.x,a[2]-p.z)>70:return
