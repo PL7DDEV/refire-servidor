@@ -400,8 +400,7 @@ def admit(key,uid,ws,hello,now,seat):
     group=waiting.setdefault(key,{"since":now,"clients":{}})
     clients=group["clients"]
     styles=hello.get("styles",[])
-    if not isinstance(styles,list) or len(styles)!=3 or not all(idx(x,0,3 if i==0 else 2) for i,x in enumerate(styles)):
-        styles=[0,0,0]
+    styles=[3 if isinstance(styles,list) and len(styles)==3 and idx(styles[0],3,3) else 0,0,0]
     clients[uid]=(ws,str(hello.get("name","Jogador")),styles,seat,hello.get("voice") is True)
     if len(clients)<len(party):
         for client,_,_,_,_ in clients.values():
