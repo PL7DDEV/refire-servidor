@@ -57,6 +57,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 await w.send(json.dumps(dict(op="move",a=[0,0,-i,0,0,6,0,0,0,0])))
             await asyncio.sleep(.35)
             a,b=sockets[:2]
+            await a.send(json.dumps(dict(op="ping",seq=54)))
+            self.assertEqual(await receive(a,"pong"),{"op":"pong","seq":54})
             for _ in range(2):
                 await a.send(json.dumps(dict(op="fire",id=starts[1]["slot"],head=True,damage=30000)))
                 self.assertEqual((await receive(a,"hit"))["amount"],196 if _==0 else 4)

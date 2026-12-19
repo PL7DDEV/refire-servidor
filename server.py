@@ -454,7 +454,11 @@ async def play(ws):
                 total+=1
                 if total>70:break
                 m=json.loads(raw)
-                if seat and isinstance(m,dict):seat[0].action(seat[1],m,now)
+                if not seat or not isinstance(m,dict):continue
+                if m.get("op")=="ping" and idx(m.get("seq"),1,2147483647):
+                    seat[1].send(op="pong",seq=m["seq"])
+                else:
+                    seat[0].action(seat[1],m,now)
     except (ConnectionClosed,TimeoutError,ValueError,RecursionError):pass
     finally:
         sessions.discard(uid)
