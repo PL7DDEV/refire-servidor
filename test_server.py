@@ -31,6 +31,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 if r.done:break
             self.assertTrue(r.done)
     async def test_full(self):
+        s.auth_slots=asyncio.Semaphore(4)
         s.rooms.clear()
         async with AsyncExitStack() as stack:
             service=await stack.enter_async_context(s.serve(s.play,"127.0.0.1",0,process_request=s.health))
@@ -64,3 +65,77 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(s.sessions),46)
             await asyncio.gather(*(w.close() for w in sockets))
         self.assertFalse(s.sessions)
+
+class TeamTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        s.auth_slots=asyncio.Semaphore(4)
+        s.rooms.clear()
+        s.waiting.clear()
+        self.stack=AsyncExitStack()
+        self.addAsyncCleanup(self.stack.aclose)
+        service=await self.stack.enter_async_context(s.serve(s.play,"127.0.0.1",0,process_request=s.health))
+        self.url=f"ws://127.0.0.1:{service.sockets[0].getsockname()[1]}/v2/br"
+        self.stack.enter_context(patch.object(s,"verify",lambda t:(t.split('.')[1],time.time()+600)))
+        self.stack.callback(asyncio.create_task(s.tick()).cancel)
+
+    async def client(self,i,width,party=None):
+        ws=await self.stack.enter_async_context(connect(self.url))
+        await ws.send(json.dumps(dict(op="queue",mode="ranked",width=width,token=f"x.{i}.z",
+                                      party=list(map(str,party or [i])),name="P"+str(i))))
+        return ws
+
+    async def full(self,width):
+        n=s.CAPACITY[width]
+        w=await asyncio.gather(*(self.client(i,width,range(i//width*width,i//width*width+width)) for i in range(n)))
+        data=await asyncio.gather(*(receive(ws,"start") for ws in w))
+        for i,m in enumerate(data):
+            expected=set(range(i//width*width,i//width*width+width))-{i}
+            self.assertEqual({x["slot"] for x in m["allies"]},{data[j]["slot"] for j in expected})
+        room=next(iter(s.rooms.values()))
+        self.assertEqual(len(room.teams),n//width)
+        p,q,enemy=[room.live[data[i]["slot"]] for i in (0,1,width)]
+        room.damage(q,p,250,True)
+        self.assertEqual(p.hp,200)
+        room.damage(q,enemy,250,True)
+        self.assertEqual(q.kills,1)
+        room.eliminate(p)
+        self.assertIn(p.slot,room.watch)
+        for _ in range(20):
+            msg=await receive(w[0],"state")
+            if msg["hp"]==0:break
+        self.assertEqual(room.live[msg["focus"]].team,p.team)
+        for other in list(room.live.values()):
+            if other.team!=p.team:room.eliminate(other)
+        for ws in w[:width]:
+            result=await receive(ws,"end")
+            self.assertEqual(result["place"],1)
+            self.assertEqual(result["team_stats"][str(q.slot)]["damage"],200)
+            self.assertEqual(len(result["team_stats"]),width)
+        self.assertEqual((await receive(w[width],"end"))["place"],n//width)
+        await asyncio.gather(*(ws.close() for ws in w))
+
+    async def test_duos(self):await self.full(2)
+    async def test_squads(self):await self.full(4)
+
+    async def test_cancel(self):
+        a=await self.client(1,2,[1,2])
+        self.assertEqual((await receive(a,"party"))["count"],1)
+        self.assertFalse(s.rooms)
+        b=await self.client(2,2,[2,1])
+        await receive(b,"queue")
+        await b.close()
+        self.assertEqual((await receive(a,"error"))["code"],4006)
+        self.assertFalse(s.waiting)
+
+    async def test_fill(self):
+        a=await self.client(1,2)
+        b=await self.client(2,4)
+        await receive(a,"queue")
+        await receive(b,"queue")
+        self.assertEqual(len(s.rooms),2)
+        for room in s.rooms.values():room.deadline=time.monotonic()
+        for ws,size in [(a,2),(b,4)]:
+            info=await receive(ws,"start")
+            self.assertEqual(info["humans"],1)
+            self.assertEqual(len(info["allies"]),size-1)
+            self.assertEqual(len(info["names"]),s.CAPACITY[size])

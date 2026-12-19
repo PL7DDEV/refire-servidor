@@ -1,4 +1,4 @@
-"""ReFIRE BR - solo, two separate matchmaking pools."""
+"""ReFIRE BR - solo, duos and squads."""
 import asyncio
 import json
 import math
@@ -17,6 +17,8 @@ KEYS = jwt.PyJWKClient(
     timeout=6,
 )
 rooms = {}
+waiting = {}
+CAPACITY = {1:45, 2:48, 4:48}
 sessions = set()
 auth_slots = asyncio.Semaphore(4)
 
@@ -37,7 +39,7 @@ import struct
 from pathlib import Path
 from websockets.asyncio.server import broadcast
 
-SIZE, WAIT, TICK = 45, 30, .125
+WAIT, TICK = 30, .125
 POWER = [26,18,23,21,16,84,98,48,40]
 COOLDOWN = [.16,.11,.14,.13,.09,.56,.94,.39,.43]
 terrain = struct.unpack("<410881h",gzip.decompress(Path(__file__).with_name("navigation.gz").read_bytes()))
@@ -85,6 +87,12 @@ class Player:
     shots: int = 0
     next_item: float = 0
     budget: float = 3
+    team: int = 0
+    damage: int = 0
+    heads: int = 0
+    survived: int = -1
+    group: tuple = ()
+    styles: tuple = ()
     def send(self,**msg):
         if self.ws:
             broadcast([self.ws],wire(msg))
@@ -94,7 +102,12 @@ class Player:
 
 
 class Match:
-    def __init__(self,mode,now):
+    def __init__(self,mode,now,width=1):
+        self.width=width
+        self.capacity=CAPACITY[width]
+        self.teams={}
+        self.watch={}
+        self.elapsed=0
         self.mode=mode
         self.deadline=now+WAIT
         self.live={}
@@ -109,9 +122,16 @@ class Match:
         self.rng=random.Random()
         self.next_drop=1000000
 
-    def add(self,ws,name):
-        slot=next(i for i in range(1,SIZE+1) if i not in self.live)
+    def spot(self,count):
+        for team in range(self.capacity//self.width):
+            if sum(p.team==team for p in self.live.values())+count<=self.width:
+                return team
+        return None
+
+    def add(self,ws,name,team=None):
+        slot=next(i for i in range(1,self.capacity+1) if i not in self.live)
         p=Player(slot,name[:18],ws)
+        p.team=self.spot(1) if team is None else team
         self.live[slot]=p
         return p
 
@@ -119,10 +139,12 @@ class Match:
         self.started=True
         self.epoch=now+2
         self.humans=len(self.live)
-        while len(self.live)<SIZE:
+        while len(self.live)<self.capacity:
             bot=self.add(None,"Bot %02d"%(len(self.live)+1))
+            mate=next((q for q in self.live.values() if q.team==bot.team and not q.stage),None)
             for _ in range(500):
                 x,z=self.rng.uniform(-250,250),self.rng.uniform(-250,250)
+                if mate:x,z=mate.x+self.rng.uniform(-6,6),mate.z+self.rng.uniform(-6,6)
                 if ground(x,z)>-500:
                     bot.x,bot.z,bot.y=x,z,ground(x,z)
                     break
@@ -130,23 +152,48 @@ class Match:
         names={i:p.name for i,p in self.live.items()}
         seed=secrets.randbelow(2**30)
         for p in self.live.values():
-            p.send(op="start",slot=p.slot,names=names,seed=seed,humans=self.humans,mode=self.mode)
+            self.teams.setdefault(p.team,[]).append(p)
+        for mates in self.teams.values():
+            if any(m.ws for m in mates):
+                for m in mates:
+                    if not m.ws:m.stage=1
+        for p in self.live.values():
+            allies=[{"slot":q.slot,"styles":q.styles} for q in self.teams[p.team] if q!=p]
+            p.send(op="start",slot=p.slot,names=names,seed=seed,humans=self.humans,
+                   mode=self.mode,width=self.width,capacity=self.capacity,allies=allies)
+
+    def finish_team(self,team,place):
+        members=self.teams[team]
+        stats={str(p.slot):dict(kills=p.kills,damage=p.damage,headshots=p.heads,
+                seconds=p.survived if p.survived>=0 else self.elapsed,
+                weapon=min(p.gun,7),points=(30 if place==1 else 15 if place<=3 else 5)+2*p.kills
+                if self.mode=="ranked" else 0) for p in members}
+        for p in members:
+            self.watch.pop(p.slot,None)
+            p.send(op="end",place=place,kills=p.kills,team_stats=stats)
 
     def eliminate(self,p,attacker=None,head=False):
-        if not self.live.pop(p.slot,None):return
+        if self.done or not self.live.pop(p.slot,None):return
+        p.survived=self.elapsed
         p.hp=0
         if attacker:attacker.kills+=1
         self.events.append(["out",p.slot,attacker.slot if attacker else 0,head,
                             attacker.gun if attacker else 0,attacker.tier if attacker else 0])
-        p.send(op="end",place=len(self.live)+1,kills=p.kills)
-        if len(self.live)==1:
-            winner=next(iter(self.live.values()))
-            winner.send(op="end",place=1,kills=winner.kills)
+        remaining={q.team for q in self.live.values()}
+        if p.team not in remaining:
+            self.finish_team(p.team,len(remaining)+1)
+        elif p.ws:
+            self.watch[p.slot]=p
+        if len(remaining)==1:
+            self.finish_team(next(iter(remaining)),1)
             self.done=True
 
     def damage(self,p,q,raw,head):
+        if p.team==q.team or not p.hp or q.hp<=0:return
         protection=q.helmet if head else q.vest
         amount=min(math.ceil(q.hp),round(raw*(1-.15*protection)))
+        p.damage+=amount
+        p.heads+=int(head)
         q.hp-=amount
         q.send(op="hurt",src=p.slot,raw=raw,head=head,hp=max(0,q.hp))
         p.send(op="hit",id=q.slot,amount=amount,head=head,fatal=q.hp<=0)
@@ -178,7 +225,7 @@ class Match:
         if op=="fire" and now>=p.next_fire:
             p.next_fire=now+COOLDOWN[p.gun]*(1-.025*p.tier)*.9
             p.shots+=1
-            if not idx(key,1,SIZE):return
+            if not idx(key,1,self.capacity):return
             q=self.live.get(key)
             if not q or q==p or q.stage==1 or p.dist(q)>(3 if p.gun==8 else 70)**2:return
             dx,dz=q.x-p.x,q.z-p.z
@@ -225,11 +272,30 @@ class Match:
             if hp<=damage:del self.walls[key]
             else:self.walls[key]=(a,expiry,hp-damage)
 
+    def deploy_bot(self,p):
+        humans=[q for q in self.teams[p.team] if q.ws and q.hp>0]
+        leader=next((q for q in humans if not q.stage),None)
+        if not leader and humans:return
+        if leader:
+            for _ in range(100):
+                x=leader.x+self.rng.uniform(-9,9)
+                z=leader.z+self.rng.uniform(-9,9)
+                h=ground(x,z)
+                if h>-500 and math.hypot(x-leader.x,z-leader.z)>3:
+                    p.x,p.y,p.z=x,h,z
+                    break
+        p.stage=0
+
     def bot(self,p,now):
-        others=[q for q in self.live.values() if q!=p and not q.stage]
+        others=[q for q in self.live.values() if q.team!=p.team and not q.stage]
         q=min(others,key=p.dist,default=None)
         chase=q and p.dist(q)<65**2 and math.hypot(p.x,p.z)<self.radius-5
         dx,dz=(q.x-p.x,q.z-p.z) if chase else (-p.x,-p.z)
+        if not chase and math.hypot(p.x,p.z)<self.radius-10:
+            friend=next((m for m in self.teams[p.team] if m.ws and m.hp>0 and not m.stage),None)
+            if friend:
+                dx,dz=friend.x-p.x,friend.z-p.z
+                if math.hypot(dx,dz)<5:return
         d=math.hypot(dx,dz)
         p.yaw=math.atan2(-dx,-dz)
         if chase and d<18 and now>=p.next_fire:
@@ -253,21 +319,25 @@ class Match:
 
     def tick(self,now):
         humans=[p for p in self.live.values() if p.ws]
-        if not humans or self.done:
+        if (not humans and not self.watch) or self.done:
             self.done=True
             return
         self.frame+=1
         if not self.started:
-            if len(humans)==SIZE or now>=self.deadline:self.start(now)
+            if len(humans)==self.capacity or now>=self.deadline:self.start(now)
             elif self.frame%8==1:
                 for p in humans:p.send(op="queue",count=len(humans),seconds=math.ceil(self.deadline-now))
             return
         t=max(0,now-self.epoch)
+        self.elapsed=int(t)
         self.radius=max(0,455-max(0,t-90)*2)
         self.walls={k:v for k,v in self.walls.items() if v[1]>now}
         for p in list(self.live.values()):
             if self.done:break
             if p.hp<=0:continue
+            if not p.ws and p.stage:
+                self.deploy_bot(p)
+                if p.stage:continue
             if (p.ws and ((not p.last and t>25) or (p.last and now-p.last>12) or (p.stage and t>70))):
                 self.eliminate(p)
             elif math.hypot(p.x,p.z)>self.radius or t>330:
@@ -277,23 +347,72 @@ class Match:
                 self.bot(p,now)
         rows={p.slot:[p.slot,round(p.x,2),round(p.y,2),round(p.z,2),round(p.yaw,3),
                       p.stage,p.gun,p.duck,math.ceil(p.hp),p.shots] for p in self.live.values()}
-        for p in humans:
-            if not p.hp or p.ws.transport.get_write_buffer_size()>65536:
-                if p.hp:p.ws.transport.close()
+        if self.done:return
+        for p in {u.slot:u for u in humans+list(self.watch.values())}.values():
+            if p.ws is None or (p.hp<=0 and p.slot not in self.watch):continue
+            if p.ws.transport.get_write_buffer_size()>65536:
+                p.ws.transport.close()
                 continue
-            nearby=[rows[q.slot] for q in self.live.values() if q!=p and q.stage!=1 and p.dist(q)<135**2]
+            allies=[q for q in self.teams[p.team] if q!=p and q.hp>0]
+            if p.hp<=0 and not allies:continue
+            focus=p if p.hp>0 else allies[0]
+            nearby=[rows[q.slot] for q in self.live.values() if q!=p and
+                    (q.team==p.team or (q.stage!=1 and focus.dist(q)<135**2))]
             p.send(op="state",t=round(t,3),hp=round(p.hp,2),alive=len(rows),kills=p.kills,
-                   radius=round(self.radius,2),players=nearby,events=self.events)
+                   radius=round(self.radius,2),players=nearby,events=self.events,focus=focus.slot)
         self.events.clear()
 
 
 async def tick():
     while True:
         now=time.monotonic()
+        for key,group in list(waiting.items()):
+            if now-group["since"]>90:
+                cancel_group(key,4006)
         for code,room in list(rooms.items()):
             room.tick(now)
             if room.done:rooms.pop(code,None)
         await asyncio.sleep(max(.01,TICK-(time.monotonic()-now)))
+
+
+def reject(ws,code):
+    broadcast([ws],wire(dict(op="error",code=code)))
+    asyncio.create_task(ws.close(code,"Fila encerrada"))
+
+
+def cancel_group(key,code):
+    group=waiting.pop(key,None)
+    if group:
+        for ws,_,_,_ in group["clients"].values():reject(ws,code)
+
+
+def admit(key,uid,ws,hello,now,seat):
+    mode,width,party=key
+    group=waiting.setdefault(key,{"since":now,"clients":{}})
+    clients=group["clients"]
+    styles=hello.get("styles",[])
+    if not isinstance(styles,list) or len(styles)!=3 or not all(idx(x,0,2) for x in styles):
+        styles=[0,0,0]
+    clients[uid]=(ws,str(hello.get("name","Jogador")),styles,seat)
+    if len(clients)<len(party):
+        for client,_,_,_ in clients.values():
+            broadcast([client],wire(dict(op="party",count=len(clients),total=len(party))))
+        return
+    room=next((r for r in rooms.values() if r.mode==mode and r.width==width and
+               not r.started and not r.done and r.deadline>now and r.spot(len(party)) is not None),None)
+    if not room:
+        if len(rooms)>=6:
+            cancel_group(key,4002)
+            return
+        room=Match(mode,now,width)
+        rooms[secrets.token_hex(8)]=room
+    waiting.pop(key)
+    team=room.spot(len(party))
+    for client,name,styles,ref in clients.values():
+        p=room.add(client,name,team)
+        p.group=party
+        p.styles=styles
+        ref.extend([room,p])
 
 
 async def play(ws):
@@ -310,41 +429,54 @@ async def play(ws):
     if hello.get("op")!="queue" or mode not in ("casual","ranked"):
         await ws.close(4003,"Atualize o jogo")
         return
-    if uid in sessions or len(sessions)>=90:
+    if uid in sessions or len(sessions)>=96:
         await ws.close(4002,"Sessao indisponivel")
         return
+    width=hello.get("width",1)
+    party=hello.get("party",[uid])
+    if (type(width)!=int or width not in CAPACITY or not isinstance(party,list)
+        or not 1<=len(party)<=width or uid not in party
+        or not all(isinstance(v,str) and 0<len(v)<=128 for v in party)
+        or len(set(party))!=len(party)):
+        await ws.close(4003,"Equipe invalida")
+        return
+    key=(mode,width,tuple(sorted(party)))
     now=time.monotonic()
-    room=next((r for r in rooms.values() if r.mode==mode and not r.started and not r.done
-               and len(r.live)<SIZE and r.deadline>now),None)
-    if not room:
-        if len(rooms)>=4:
-            await ws.close(4002,"Servidor cheio")
-            return
-        room=Match(mode,now)
-        rooms[secrets.token_hex(8)]=room
-    p=room.add(ws,str(hello.get("name","Jogador")))
+    seat=[]
+    admit(key,uid,ws,hello,now,seat)
     sessions.add(uid)
     try:
         window,total=now,0
-        async with asyncio.timeout(450):
+        async with asyncio.timeout(510):
             async for raw in ws:
                 now=time.monotonic()
                 if now-window>=1:window,total=now,0
                 total+=1
                 if total>70:break
                 m=json.loads(raw)
-                if isinstance(m,dict):room.action(p,m,now)
+                if seat and isinstance(m,dict):seat[0].action(seat[1],m,now)
     except (ConnectionClosed,TimeoutError,ValueError,RecursionError):pass
     finally:
         sessions.discard(uid)
-        if not room.started:
-            room.live.pop(p.slot,None)
-            if not room.live:room.done=True
-        elif not room.done and p.hp:room.eliminate(p)
+        if not seat:
+            if waiting.get(key,{}).get("clients",{}).get(uid,[None])[0] is ws:
+                cancel_group(key,4006)
+        else:
+            room,p=seat
+            if not room.started:
+                for q in list(room.live.values()):
+                    if q.group==p.group:
+                        room.live.pop(q.slot,None)
+                        if q!=p:reject(q.ws,4006)
+                if not room.live:room.done=True
+            elif not room.done:
+                p.ws=None
+                room.watch.pop(p.slot,None)
+                if p.hp:room.eliminate(p)
 
 
 def health(ws,request):
-    if request.path in ("/","/healthz"):return ws.respond(200,"ReFIRE BR v2 - 45 players\n")
+    if request.path in ("/","/healthz"):return ws.respond(200,"ReFIRE BR - Solo / Duo / Squad\n")
     if request.path!="/v2/br":return ws.respond(404,"Not found\n")
 
 
