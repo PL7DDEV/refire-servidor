@@ -93,6 +93,8 @@ class Player:
     survived: int = -1
     group: tuple = ()
     styles: tuple = ()
+    voice: bool = False
+    muted: tuple = ()
     def send(self,**msg):
         if self.ws:
             broadcast([self.ws],wire(msg))
@@ -158,9 +160,16 @@ class Match:
                 for m in mates:
                     if not m.ws:m.stage=1
         for p in self.live.values():
-            allies=[{"slot":q.slot,"styles":q.styles} for q in self.teams[p.team] if q!=p]
+            allies=[{"slot":q.slot,"styles":q.styles,"voice":q.voice,"bot":not q.ws} for q in self.teams[p.team] if q!=p]
             p.send(op="start",slot=p.slot,names=names,seed=seed,humans=self.humans,
                    mode=self.mode,width=self.width,capacity=self.capacity,allies=allies)
+
+    def relay_audio(self,p,pcm):
+        if not self.started or self.done or not p.voice or len(pcm)!=960:return
+        if p.slot not in self.live and p.slot not in self.watch:return
+        peers=[q.ws for q in self.teams[p.team] if q!=p and q.ws and q.voice
+               and p.slot not in q.muted and q.ws.transport.get_write_buffer_size()<8192]
+        if peers:broadcast(peers,bytes([p.slot])+pcm)
 
     def finish_team(self,team,place):
         members=self.teams[team]
@@ -383,7 +392,7 @@ def reject(ws,code):
 def cancel_group(key,code):
     group=waiting.pop(key,None)
     if group:
-        for ws,_,_,_ in group["clients"].values():reject(ws,code)
+        for ws,_,_,_,_ in group["clients"].values():reject(ws,code)
 
 
 def admit(key,uid,ws,hello,now,seat):
@@ -393,9 +402,9 @@ def admit(key,uid,ws,hello,now,seat):
     styles=hello.get("styles",[])
     if not isinstance(styles,list) or len(styles)!=3 or not all(idx(x,0,2) for x in styles):
         styles=[0,0,0]
-    clients[uid]=(ws,str(hello.get("name","Jogador")),styles,seat)
+    clients[uid]=(ws,str(hello.get("name","Jogador")),styles,seat,hello.get("voice") is True)
     if len(clients)<len(party):
-        for client,_,_,_ in clients.values():
+        for client,_,_,_,_ in clients.values():
             broadcast([client],wire(dict(op="party",count=len(clients),total=len(party))))
         return
     room=next((r for r in rooms.values() if r.mode==mode and r.width==width and
@@ -408,10 +417,11 @@ def admit(key,uid,ws,hello,now,seat):
         rooms[secrets.token_hex(8)]=room
     waiting.pop(key)
     team=room.spot(len(party))
-    for client,name,styles,ref in clients.values():
+    for client,name,styles,ref,voice in clients.values():
         p=room.add(client,name,team)
         p.group=party
         p.styles=styles
+        p.voice=voice
         ref.extend([room,p])
 
 
@@ -453,9 +463,16 @@ async def play(ws):
                 if now-window>=1:window,total=now,0
                 total+=1
                 if total>70:break
+                if isinstance(raw,bytes):
+                    if seat:seat[0].relay_audio(seat[1],raw)
+                    continue
                 m=json.loads(raw)
                 if not seat or not isinstance(m,dict):continue
-                if m.get("op")=="ping" and idx(m.get("seq"),1,2147483647):
+                if m.get("op")=="mute":
+                    ids=m.get("ids")
+                    if isinstance(ids,list) and len(ids)<=3 and all(idx(v,1,48) for v in ids):
+                        seat[1].muted=tuple(ids)
+                elif m.get("op")=="ping" and idx(m.get("seq"),1,2147483647):
                     seat[1].send(op="pong",seq=m["seq"])
                 else:
                     seat[0].action(seat[1],m,now)

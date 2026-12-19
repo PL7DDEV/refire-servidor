@@ -82,7 +82,7 @@ class TeamTests(unittest.IsolatedAsyncioTestCase):
 
     async def client(self,i,width,party=None):
         ws=await self.stack.enter_async_context(connect(self.url))
-        await ws.send(json.dumps(dict(op="queue",mode="ranked",width=width,token=f"x.{i}.z",
+        await ws.send(json.dumps(dict(op="queue",mode="ranked",width=width,voice=True,token=f"x.{i}.z",
                                       party=list(map(str,party or [i])),name="P"+str(i))))
         return ws
 
@@ -141,3 +141,25 @@ class TeamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(info["humans"],1)
             self.assertEqual(len(info["allies"]),size-1)
             self.assertEqual(len(info["names"]),s.CAPACITY[size])
+
+    async def test_voice(self):
+        a,b,c,d=[await self.client(i,2) for i in range(4)]
+        await receive(d,'queue')
+        room=next(iter(s.rooms.values()))
+        room.deadline=time.monotonic()
+        first=await receive(a,"start")
+        for ws in (b,c,d):await receive(ws,"start")
+        await a.send(bytes(960))
+        async with asyncio.timeout(2):
+            msg=await b.recv()
+            while not isinstance(msg,bytes):msg=await b.recv()
+        self.assertEqual(msg,bytes([first["slot"]])+bytes(960))
+        await b.send(json.dumps(dict(op="mute",ids=[first["slot"]])))
+        await b.send(json.dumps(dict(op="ping",seq=1)))
+        await receive(b,"pong")
+        await a.send(bytes(960))
+        await a.send(json.dumps(dict(op="ping",seq=2)))
+        await receive(a,"pong")
+        for ws in (b,c,d):
+            await ws.send(json.dumps(dict(op="ping",seq=3)))
+            await receive(ws,"pong") # A leaked binary packet would fail JSON decoding.
