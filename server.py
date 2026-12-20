@@ -64,6 +64,24 @@ def wire(data):
     return json.dumps(data,separators=(",",":"),allow_nan=False)
 
 
+CAP=(28,30,26,32,24,2,5,7)
+
+def clean_item(d):
+    if not isinstance(d,dict):return
+    kind,i=d.get("kind"),d.get("id")
+    bounds={"ammo":(0,4),"gun":(0,7),"kit":(0,0),"ice":(0,0),"bag":(1,3),
+            "vest":(1,3),"helmet":(1,3),"scope":(2,4)}
+    if not isinstance(kind,str) or kind not in bounds or not idx(i,*bounds[kind]):return
+    if kind=="scope" and i==3:return
+    if not idx(d.get("qty"),0 if kind=="gun" else 1,100) or not idx(d.get("tier"),0,4):return
+    if kind=="gun" and d["qty"]>CAP[i]:return
+    if kind not in ("gun","ammo") and d["qty"]!=1:return
+    data={k:d[k] for k in ("id","kind","qty","tier")}
+    if kind=="gun" and idx(d.get("scope"),2,4) and (d["scope"]==2 and i<=4 or d["scope"]==4 and i in (0,2,3)):data["scope"]=d["scope"]
+    if kind in ("vest","helmet") and num(d.get("durability"),0,120):data["durability"]=d["durability"]
+    return data
+
+
 @dataclass
 class Player:
     slot: int
@@ -87,6 +105,7 @@ class Player:
     last: float = 0
     shots: int = 0
     next_item: float = 0
+    inventory: list | None = None
     budget: float = 3
     team: int = 0
     damage: int = 0
@@ -124,6 +143,7 @@ class Match:
         self.radius=455
         self.rng=random.Random()
         self.next_drop=1000000
+        self.crates={}
 
     def spot(self,count):
         for team in range(self.capacity//self.width):
@@ -189,6 +209,21 @@ class Match:
         if attacker:attacker.kills+=1
         self.events.append(["out",p.slot,attacker.slot if attacker else 0,head,
                             attacker.gun if attacker else 0,attacker.tier if attacker else 0])
+        if not p.stage:
+            items=p.inventory
+            if items is None:  # Bots and clients predating inventory sync
+                items=[dict(kind="kit",id=0,tier=1,qty=1)]
+                if p.gun<8:
+                    ammo=(0,1,0,0,1,2,3,4)[p.gun]
+                    items.extend([dict(kind="gun",id=p.gun,tier=p.tier,qty=CAP[p.gun]),
+                                  dict(kind="ammo",id=ammo,tier=0,qty=(24,30,8,6,12)[ammo])])
+                for kind,lvl in (("vest",p.vest),("helmet",p.helmet)):
+                    if lvl:items.append(dict(kind=kind,id=lvl,tier=lvl,qty=1))
+            pos=[p.x,p.y,p.z]
+            for item in items:
+                self.next_drop+=1
+                self.crates[self.next_drop]=pos
+                self.events.append(["drop",self.next_drop,pos,item,p.slot])
         remaining={q.team for q in self.live.values()}
         if p.team not in remaining:
             self.finish_team(p.team,len(remaining)+1)
@@ -229,6 +264,10 @@ class Match:
                 p.budget-=dist
             p.x,p.y,p.z,p.yaw,p.stage,p.gun,p.tier=x,y,z,yaw,stage,gun,tier
             p.duck,p.vest,p.helmet,p.last=duck,vest,helmet,now
+            items=m.get("bag")
+            if isinstance(items,list) and len(items)<=40:
+                clean=[clean_item(d) for d in items]
+                if all(clean):p.inventory=clean
             return
         if p.stage or len(self.events)>240:return
         key=m.get("id")
@@ -249,19 +288,14 @@ class Match:
             d,a=m.get("data"),m.get("pos")
             if not isinstance(d,dict) or not isinstance(a,list) or len(a)!=3:return
             if not all(num(v,-330,330) for v in a) or math.dist(a,[p.x,p.y,p.z])>6:return
-            kind,i=d.get("kind"),d.get("id")
-            bounds={"ammo":(0,4),"gun":(0,7),"kit":(0,0),"ice":(0,0),"bag":(1,3),
-                    "vest":(1,3),"helmet":(1,3),"scope":(2,4)}
-            if not isinstance(kind,str) or kind not in bounds or not idx(i,*bounds[kind]):return
-            if kind=="scope" and i==3:return
-            if not idx(d.get("qty"),0,100) or not idx(d.get("tier"),0,4):return
-            data={k:d[k] for k in ("id","kind","qty","tier")}
-            if kind=="gun" and idx(d.get("scope"),2,4) and d["scope"]!=3:data["scope"]=d["scope"]
-            if kind in ("vest","helmet") and num(d.get("durability"),0,120):data["durability"]=d["durability"]
+            data=clean_item(d)
+            if not data:return
             self.next_drop+=1
             self.events.append(["drop",self.next_drop,a,data])
             p.next_item=now+.04
         elif op=="take" and idx(key,1,self.next_drop) and now>=p.next_item:
+            pos=self.crates.get(key)
+            if pos and (abs(p.y-pos[1])>1.5 or math.dist((p.x,p.y,p.z),pos)>3):return
             p.next_item=now+.04
             if key not in self.taken and len(self.taken)<12000:
                 self.taken.add(key)
