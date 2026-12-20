@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import jwt
 from royale import checkout
+from pix import payment, KEY as PIX_KEY
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
@@ -471,10 +472,13 @@ async def play(ws):
         await ws.send('{"op":"error","code":4001}')
         await ws.close(4001,"Login necessario")
         return
-    if hello.get("op")=="royale":
+    if hello.get("op") in ("royale","pix"):
         try:
             async with auth_slots:
-                answer=await asyncio.to_thread(checkout,PROJECT,uid,token,hello)
+                if hello["op"]=="pix":
+                    answer=await asyncio.to_thread(payment,PROJECT,uid,hello)
+                else:
+                    answer=await asyncio.to_thread(checkout,PROJECT,uid,token,hello)
         except Exception:
             answer={"status":"offline"}
         await ws.send(json.dumps(answer))
@@ -546,6 +550,8 @@ def health(ws,request):
 
 
 async def main():
+    print("Pix credentials:", "configured" if os.getenv("TURBOFY_CLIENT_ID") and os.getenv("TURBOFY_CLIENT_SECRET") else "missing",
+          "Firestore file:", "present" if os.path.isfile(PIX_KEY) else "missing",flush=True)
     async with serve(play,"0.0.0.0",int(os.getenv("PORT","10000")),process_request=health,
                      max_size=8192,compression=None):
         await tick()
