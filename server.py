@@ -44,13 +44,19 @@ from websockets.asyncio.server import broadcast
 WAIT, TICK = 30, .125
 POWER = [26,18,23,21,16,84,98,48,40]
 COOLDOWN = [.16,.11,.14,.13,.09,.56,.94,.39,.43]
-terrain = struct.unpack("<410881h",gzip.decompress(Path(__file__).with_name("navigation.gz").read_bytes()))
+def navigation(name,limit):
+    size=limit*2+1
+    raw=gzip.decompress(Path(__file__).with_name(name).read_bytes())
+    if len(raw)!=size*size*2:raise ValueError(name)
+    terrain=memoryview(raw).cast("h")
+    def sample(x,z):
+        if max(abs(x),abs(z))>limit:return -3276.8
+        return terrain[(round(z)+limit)*size+round(x)+limit]*.1
+    return sample
 
 
-def ground(x,z):
-    if max(abs(x),abs(z))>320:
-        return -3276.8
-    return terrain[(round(z)+320)*641+round(x)+320]*.1
+ground=navigation("navigation.gz",320)
+island_ground=navigation("island.gz",704)
 
 
 def num(v,low,high):
@@ -125,7 +131,10 @@ class Player:
 
 
 class Match:
-    def __init__(self,mode,now,width=1):
+    def __init__(self,mode,now,width=1,island=False):
+        self.island=island
+        self.ground=island_ground if island else ground
+        self.limit=704 if island else 320
         self.width=width
         self.capacity=CAPACITY[width]
         self.teams={}
@@ -141,7 +150,7 @@ class Match:
         self.walls={}
         self.seq=0
         self.frame=0
-        self.radius=455
+        self.radius=712 if island else 455
         self.rng=random.Random()
         self.next_drop=1000000
         self.crates={}
@@ -166,11 +175,12 @@ class Match:
         while len(self.live)<self.capacity:
             bot=self.add(None,"Bot %02d"%(len(self.live)+1))
             mate=next((q for q in self.live.values() if q.team==bot.team and not q.stage),None)
+            extent=565 if self.island else 250
             for _ in range(500):
-                x,z=self.rng.uniform(-250,250),self.rng.uniform(-250,250)
+                x,z=self.rng.uniform(-extent,extent),self.rng.uniform(-extent,extent)
                 if mate:x,z=mate.x+self.rng.uniform(-6,6),mate.z+self.rng.uniform(-6,6)
-                if ground(x,z)>-500:
-                    bot.x,bot.z,bot.y=x,z,ground(x,z)
+                if self.ground(x,z)>-500:
+                    bot.x,bot.z,bot.y=x,z,self.ground(x,z)
                     break
             bot.stage=0
         names={i:p.name for i,p in self.live.items()}
@@ -252,7 +262,7 @@ class Match:
             a=m.get("a")
             if not isinstance(a,list) or len(a)!=10:return
             x,y,z,yaw,stage,gun,tier,duck,vest,helmet=a
-            if not (num(x,-321,321) and num(z,-321,321) and num(y,-100,200)
+            if not (num(x,-self.limit-1,self.limit+1) and num(z,-self.limit-1,self.limit+1) and num(y,-100,200)
                     and num(yaw,-7,7) and idx(stage,0,4) and idx(gun,0,8)
                     and idx(tier,0,4) and idx(duck,0,1) and idx(vest,0,3) and idx(helmet,0,3)):return
             if p.stage==0:
@@ -288,7 +298,7 @@ class Match:
         elif op=="drop" and now>=p.next_item:
             d,a=m.get("data"),m.get("pos")
             if not isinstance(d,dict) or not isinstance(a,list) or len(a)!=3:return
-            if not all(num(v,-330,330) for v in a) or math.dist(a,[p.x,p.y,p.z])>6:return
+            if not all(num(v,-self.limit-10,self.limit+10) for v in a) or math.dist(a,[p.x,p.y,p.z])>6:return
             data=clean_item(d)
             if not data:return
             self.next_drop+=1
@@ -303,7 +313,7 @@ class Match:
                 self.events.append(["take",key,p.slot])
         elif op=="ice" and now>=p.next_ice:
             a=m.get("a")
-            if isinstance(a,list) and len(a)==4 and all(num(v,-330,330) for v in a) and math.hypot(a[0]-p.x,a[2]-p.z)<14:
+            if isinstance(a,list) and len(a)==4 and all(num(v,-self.limit-10,self.limit+10) for v in a) and math.hypot(a[0]-p.x,a[2]-p.z)<14:
                 p.next_ice=now+.8
                 self.seq+=1
                 self.walls[self.seq]=(a,now+25,360)
@@ -325,7 +335,7 @@ class Match:
             for _ in range(100):
                 x=leader.x+self.rng.uniform(-9,9)
                 z=leader.z+self.rng.uniform(-9,9)
-                h=ground(x,z)
+                h=self.ground(x,z)
                 if h>-500 and math.hypot(x-leader.x,z-leader.z)>3:
                     p.x,p.y,p.z=x,h,z
                     break
@@ -348,7 +358,7 @@ class Match:
             steps=max(1,math.ceil(d))
             for i in range(1,steps):
                 x,z=p.x+dx*i/steps,p.z+dz*i/steps
-                h=ground(x,z)
+                h=self.ground(x,z)
                 if h< -500 or h>p.y+1+(q.y-p.y)*i/steps:return
                 if any((a[0]-x)**2+(a[2]-z)**2<4 for a,_,_ in self.walls.values()):return
             p.shots+=1
@@ -357,7 +367,7 @@ class Match:
             for angle in (0,1.2,-1.2,2.6):
                 x=p.x-.75*math.sin(p.yaw+angle)
                 z=p.z-.75*math.cos(p.yaw+angle)
-                h=ground(x,z)
+                h=self.ground(x,z)
                 if abs(h-p.y)<1.1:
                     p.x,p.z,p.y=x,z,h
                     break
@@ -375,7 +385,7 @@ class Match:
             return
         t=max(0,now-self.epoch)
         self.elapsed=int(t)
-        self.radius=max(0,455-max(0,t-90)*2)
+        self.radius=max(0,712-max(0,t-105)*2.2) if self.island else max(0,455-max(0,t-90)*2)
         self.walls={k:v for k,v in self.walls.items() if v[1]>now}
         for p in list(self.live.values()):
             if self.done:break
@@ -383,9 +393,9 @@ class Match:
             if not p.ws and p.stage:
                 self.deploy_bot(p)
                 if p.stage:continue
-            if (p.ws and ((not p.last and t>25) or (p.last and now-p.last>12) or (p.stage and t>70))):
+            if (p.ws and ((not p.last and t>25) or (p.last and now-p.last>12) or (p.stage and t>(95 if self.island else 70)))):
                 self.eliminate(p)
-            elif math.hypot(p.x,p.z)>self.radius or t>330:
+            elif math.hypot(p.x,p.z)>self.radius or t>(440 if self.island else 330):
                 p.hp-=TICK*(13 if p.ws else 9)
                 if p.hp<=0:self.eliminate(p)
             elif not p.ws and t>12 and self.frame%2==p.slot%2:
@@ -432,7 +442,7 @@ def cancel_group(key,code):
 
 
 def admit(key,uid,ws,hello,now,seat):
-    mode,width,party=key
+    mode,width,party,island=key
     group=waiting.setdefault(key,{"since":now,"clients":{}})
     clients=group["clients"]
     styles=hello.get("styles",[])
@@ -444,13 +454,13 @@ def admit(key,uid,ws,hello,now,seat):
         for client,_,_,_,_ in clients.values():
             broadcast([client],wire(dict(op="party",count=len(clients),total=len(party))))
         return
-    room=next((r for r in rooms.values() if r.mode==mode and r.width==width and
+    room=next((r for r in rooms.values() if r.island==island and r.mode==mode and r.width==width and
                not r.started and not r.done and r.deadline>now and r.spot(len(party)) is not None),None)
     if not room:
         if len(rooms)>=6:
             cancel_group(key,4002)
             return
-        room=Match(mode,now,width)
+        room=Match(mode,now,width,island)
         rooms[secrets.token_hex(8)]=room
     waiting.pop(key)
     team=room.spot(len(party))
@@ -498,14 +508,14 @@ async def play(ws):
         or len(set(party))!=len(party)):
         await ws.close(4003,"Equipe invalida")
         return
-    key=(mode,width,tuple(sorted(party)))
+    key=(mode,width,tuple(sorted(party)),ws.request.path=="/v3/br")
     now=time.monotonic()
     seat=[]
     admit(key,uid,ws,hello,now,seat)
     sessions.add(uid)
     try:
         window,total=now,0
-        async with asyncio.timeout(510):
+        async with asyncio.timeout(580):
             async for raw in ws:
                 now=time.monotonic()
                 if now-window>=1:window,total=now,0
@@ -546,7 +556,7 @@ async def play(ws):
 
 def health(ws,request):
     if request.path in ("/","/healthz"):return ws.respond(200,"ReFIRE BR - Solo / Duo / Squad\n")
-    if request.path!="/v2/br":return ws.respond(404,"Not found\n")
+    if request.path not in ("/v2/br","/v3/br"):return ws.respond(404,"Not found\n")
 
 
 async def main():
