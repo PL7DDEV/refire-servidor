@@ -93,7 +93,7 @@ def payment(project, uid, msg):
         return dict(status="invalid")
     if not (os.getenv("TURBOFY_CLIENT_ID") and os.getenv("TURBOFY_CLIENT_SECRET") and os.path.isfile(KEY)):
         return dict(status="disabled")
-    headers = {"x-client-id":os.environ["TURBOFY_CLIENT_ID"],
+    headers = {"User-Agent":"ReFIRE/1.0","Accept":"application/json","x-client-id":os.environ["TURBOFY_CLIENT_ID"],
                "x-client-secret":os.environ["TURBOFY_CLIENT_SECRET"]}
     root = f"projects/{project}/databases/(default)/documents/"
     url = "https://firestore.googleapis.com/v1/"+root
@@ -122,8 +122,19 @@ def payment(project, uid, msg):
         if not charge:
             if msg.get("amount")!=amount:
                 return dict(status="retry",amount=amount)
-            charge = request(PIX,dict(headers,**{"x-idempotency-key":ref}),
-                             dict(amountCents=cents,externalRef=ref,description=f"ReFIRE - {amount} diamantes"))
+            try:
+                charge = request(PIX,dict(headers,**{"x-idempotency-key":ref}),
+                                 dict(amountCents=cents,externalRef=ref,description=f"ReFIRE - {amount} diamantes"))
+            except HTTPError as exc:
+                if exc.code not in (401,403):
+                    raise
+                # Never clear a retry whose first response may have been lost.
+                if new_order:
+                    order["status"]="cancelled"
+                    commit(write(root+path,order,rev),wallet_change(wallet,False))
+                body=exc.read(4096).decode("utf8","ignore").lower()
+                reason=next((k for k in ("cloudflare","ip_not_allowed","ip_whitelist","ip_blocked","forbidden_ip","invalid_credentials","scope","permission","revoked","expired","blocked") if k in body),"denied")
+                return dict(status="disabled",stage="gateway",http=exc.code,reason=reason)
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}",charge["id"]) or charge["amountCents"]!=cents:
             return dict(status="review")
         order.update(charge=charge["id"],status="pending")
