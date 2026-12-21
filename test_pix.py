@@ -79,3 +79,15 @@ class Payment(unittest.TestCase):
         self.status="EXPIRED"
         self.assertEqual(self.pay({})["status"],"expired")
         self.assertEqual(self.balance,20)
+
+    def test_refused(self):
+        from io import BytesIO
+        def gateway(url,headers,body=None):
+            if url==pix.PIX:
+                raise pix.HTTPError(url,403,'Forbidden',{},BytesIO(b'IP_NOT_ALLOWED'))
+            return self.call(url,headers,body)
+        with patch.object(pix,'request',gateway):
+            self.assertEqual(self.pay()['reason'],'ip_not_allowed')
+        self.assertEqual(self.pay({})['status'],'cancelled')
+        self.assertEqual(self.balance,20)
+        self.assertEqual(self.pay(dict(amount=310,rid='b'*32))['status'],'review')
