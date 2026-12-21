@@ -1,5 +1,7 @@
 """ReFIRE BR - solo, duos and squads."""
 import asyncio
+import directory
+from urllib.error import HTTPError
 import json
 import math
 import os
@@ -482,15 +484,22 @@ async def play(ws):
         await ws.send('{"op":"error","code":4001}')
         await ws.close(4001,"Login necessario")
         return
-    if hello.get("op") in ("royale","pix"):
+    if hello.get("op") in ("royale","pix","directory"):
         try:
             async with auth_slots:
-                if hello["op"]=="pix":
+                if hello["op"]=="directory":
+                    answer=await asyncio.to_thread(directory.search,PROJECT,uid,hello)
+                elif hello["op"]=="pix":
                     answer=await asyncio.to_thread(payment,PROJECT,uid,hello)
                 else:
                     answer=await asyncio.to_thread(checkout,PROJECT,uid,token,hello)
-        except Exception:
-            answer={"status":"offline"}
+        except HTTPError as e:
+            source="gateway" if e.url.startswith("https://api.turbofypay.com/") else "storage"
+            print(hello["op"],source,e.code,flush=True)
+            answer={"status":"offline","stage":source,"http":e.code}
+        except Exception as e:
+            print(hello["op"],type(e).__name__,flush=True)
+            answer={"status":"offline","stage":type(e).__name__}
         await ws.send(json.dumps(answer))
         return
     mode=hello.get("mode")
