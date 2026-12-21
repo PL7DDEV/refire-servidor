@@ -38,3 +38,11 @@ class ShopTest(unittest.TestCase):
             for i in range(2):
                 assert checkout("demo","u","demo",dict(rid="a"*32,buy=10,rev="t1"))["diamonds"]==100
             assert checkout("demo","u","demo",dict(rid="b"*32,buy=9,rev="t1"))["status"]=="conflict"
+
+class SakuraTest(unittest.TestCase):
+    def test_vip(self):
+        b={"paid":10}
+        self.assertEqual(award(b,35,309),"funds")
+        self.assertEqual(award(b,35,310),"ok")
+        self.assertEqual(award(b,35,999),"owned")
+        self.assertEqual((b["paid"],b["owned"]),(310,[35]))

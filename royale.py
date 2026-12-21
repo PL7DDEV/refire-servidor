@@ -4,7 +4,7 @@ import secrets
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
-PRICES={0:10,9:100,10:150}
+PRICES={0:10,9:100,10:150,35:300}
 WEIGHTS={4:5,5:5,6:5,7:5,8:5,11:25,12:15,13:20,14:15}
 
 def award(book, action, gross, rand=secrets.randbelow):
@@ -28,7 +28,7 @@ def award(book, action, gross, rand=secrets.randbelow):
             if ticket<0:
                 prize=k
                 break
-    if prize<=10:owned.append(prize)
+    if prize<=10 or prize==35:owned.append(prize)
     if prize in (11,12):book["gold"]=book.get("gold",0)+(50 if prize==11 else 150)
     if prize in (13,14):book["xp"]=book.get("xp",0)+(50 if prize==13 else 100)
     book.update(paid=paid+price,last=prize)
