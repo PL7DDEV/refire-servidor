@@ -143,6 +143,8 @@ def zone_radius(seconds):
     return 712 * max(0, 1 - progress / ZONE_CYCLES)
 
 
+PARKING=[[20, 0], [-235, -191], [228, 152], [351, -260], [-266, 154], [-76, 268], [-41, -350], [-424, -39], [-298, -396], [194, -484], [169, -158], [-112, 57], [96, 372], [368, 365], [-171, 491], [-418, 299], [347, 199], [-12, -541]]
+
 class Match:
     def __init__(self,mode,now,width=1,island=False):
         self.island=island
@@ -159,6 +161,9 @@ class Match:
         self.started=False
         self.done=False
         self.events=[]
+        self.cars=[[x,z,0,0] for x,z in PARKING] if island else []
+        self.drivers={}
+        self.changed=set()
         self.taken=set()
         self.walls={}
         self.seq=0
@@ -228,6 +233,7 @@ class Match:
 
     def eliminate(self,p,attacker=None,head=False):
         if self.done or not self.live.pop(p.slot,None):return
+        self.park(p)
         p.survived=self.elapsed
         p.hp=0
         if attacker:attacker.kills+=1
@@ -268,9 +274,29 @@ class Match:
         p.send(op="hit",id=q.slot,amount=amount,head=head,fatal=q.hp<=0)
         if q.hp<=0:self.eliminate(q,p,head)
 
+    def park(self,p):
+        i=self.drivers.pop(p.slot,None)
+        if i is not None:
+            self.cars[i][3]=0
+            self.changed.add(i)
+            p.budget=3
+
     def action(self,p,m,now):
         if not self.started or self.done or p.hp<=0:return
         op=m.get("op")
+        ride=self.drivers.get(p.slot)
+        if op=="ride" and not p.stage:
+            i=m.get("id")
+            if i==-1:
+                self.park(p)
+            elif ride is None and idx(i,0,len(self.cars)-1):
+                x,z,_,owner=self.cars[i]
+                if not owner and math.hypot(p.x-x,p.z-z)<=4 and abs(p.y-self.ground(x,z))<3:
+                    self.drivers[p.slot]=i
+                    self.cars[i][3]=p.slot
+                    self.changed.add(i)
+                    p.budget=5
+            return
         if op=="move":
             a=m.get("a")
             if not isinstance(a,list) or len(a)!=10:return
@@ -280,20 +306,24 @@ class Match:
                     and idx(tier,0,4) and idx(duck,0,1) and idx(vest,0,3) and idx(helmet,0,3)):return
             if p.stage==0:
                 dist=math.hypot(x-p.x,z-p.z)
-                p.budget=min(6,p.budget+max(0,now-p.last)*5.6)
+                speed=5.6 if ride is None else (27 if ride%2 else 22)
+                p.budget=min(6 if ride is None else 12,p.budget+max(0,now-p.last)*speed)
                 p.last=now
-                if stage or dist>p.budget:
+                if stage or dist>p.budget or (ride is not None and abs(y-self.ground(x,z))>2):
                     p.send(op="correct",pos=[p.x,p.y,p.z])
                     return
                 p.budget-=dist
             p.x,p.y,p.z,p.yaw,p.stage,p.gun,p.tier=x,y,z,yaw,stage,gun,tier
             p.duck,p.vest,p.helmet,p.last=duck,vest,helmet,now
+            if ride is not None:
+                self.cars[ride][:3]=[round(x,2),round(z,2),round(yaw,3)]
+                self.changed.add(ride)
             items=m.get("bag")
             if isinstance(items,list) and len(items)<=40:
                 clean=[clean_item(d) for d in items]
                 if all(clean):p.inventory=clean
             return
-        if p.stage or len(self.events)>240:return
+        if ride is not None or p.stage or len(self.events)>240:return
         key=m.get("id")
         if op=="fire" and now>=p.next_fire:
             p.next_fire=now+COOLDOWN[p.gun]*(1-.025*p.tier)*.9
@@ -416,6 +446,8 @@ class Match:
         rows={p.slot:[p.slot,round(p.x,2),round(p.y,2),round(p.z,2),round(p.yaw,3),
                       p.stage,p.gun,p.duck,math.ceil(p.hp),p.shots] for p in self.live.values()}
         if self.done:return
+        self.events.extend(["ride",i,*self.cars[i]] for i in self.changed)
+        self.changed.clear()
         for p in {u.slot:u for u in humans+list(self.watch.values())}.values():
             if p.ws is None or (p.hp<=0 and p.slot not in self.watch):continue
             if p.ws.transport.get_write_buffer_size()>65536:
