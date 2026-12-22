@@ -132,6 +132,17 @@ class Player:
         return (self.x-q.x)**2+(self.z-q.z)**2+(self.y-q.y)**2
 
 
+ZONE_CYCLES = 12
+ZONE_PERIOD = 90
+ZONE_END = ZONE_CYCLES * ZONE_PERIOD
+
+
+def zone_radius(seconds):
+    cycle, phase = divmod(max(seconds, 0), ZONE_PERIOD)
+    progress = cycle + max(0, phase - 60) / 30
+    return 712 * max(0, 1 - progress / ZONE_CYCLES)
+
+
 class Match:
     def __init__(self,mode,now,width=1,island=False):
         self.island=island
@@ -387,7 +398,7 @@ class Match:
             return
         t=max(0,now-self.epoch)
         self.elapsed=int(t)
-        self.radius=max(0,712-max(0,t-105)*2.2) if self.island else max(0,455-max(0,t-90)*2)
+        self.radius=zone_radius(t) if self.island else max(0,455-max(0,t-90)*2)
         self.walls={k:v for k,v in self.walls.items() if v[1]>now}
         for p in list(self.live.values()):
             if self.done:break
@@ -397,7 +408,7 @@ class Match:
                 if p.stage:continue
             if (p.ws and ((not p.last and t>25) or (p.last and now-p.last>12) or (p.stage and t>(95 if self.island else 70)))):
                 self.eliminate(p)
-            elif math.hypot(p.x,p.z)>self.radius or t>(440 if self.island else 330):
+            elif math.hypot(p.x,p.z)>self.radius or t>=(ZONE_END if self.island else 330):
                 p.hp-=TICK*(13 if p.ws else 9)
                 if p.hp<=0:self.eliminate(p)
             elif not p.ws and t>12 and self.frame%2==p.slot%2:
@@ -524,7 +535,7 @@ async def play(ws):
     sessions.add(uid)
     try:
         window,total=now,0
-        async with asyncio.timeout(580):
+        async with asyncio.timeout(ZONE_END + 180 if key[3] else 580):
             async for raw in ws:
                 now=time.monotonic()
                 if now-window>=1:window,total=now,0
